@@ -636,6 +636,14 @@ extension SWBBuildServiceConnection.State {
     }
 }
 
+extension SWBDispatchData {
+    func bytes() -> [UInt8] {
+        [UInt8](unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            initializedCount = copyBytes(to: buffer)
+        }
+    }
+}
+
 fileprivate extension SWBDispatchData {
     static func encodingIPCErrorStringUsingMsgPack(_ string: String) -> Self {
         let serializer = MsgPackSerializer()
