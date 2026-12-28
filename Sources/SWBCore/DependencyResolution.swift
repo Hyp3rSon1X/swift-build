@@ -147,6 +147,8 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
     let canonicalNameSuffix: String?
     /// Whether or not to enable Swift compilation cache.
     let swiftCompileCache: Bool?
+    /// Whether to build for the host with the platform's own SDK, although the run destination is a Swift SDK for the same platform. See `BuildParameters.hostSDKForCrossCompilation(core:)`.
+    let usesHostSDK: Bool
 
     // Other properties.
 
@@ -175,7 +177,8 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
     private func effectiveSDKRootOverride(originalParameters: BuildParameters, workspaceContext: WorkspaceContext) -> String? {
         if let platform {
             let sdkNameBase: String?
-            if let runDestination = originalParameters.activeRunDestination,
+            if !usesHostSDK,
+               let runDestination = originalParameters.activeRunDestination,
                let runDestinationSDK = try? workspaceContext.sdkRegistry.lookup(nameOrPath: runDestination.sdk, basePath: Path.root, activeRunDestination: runDestination),
                Self.platform(forSDK: runDestinationSDK, workspaceContext: workspaceContext) === platform {
                 sdkNameBase = runDestinationSDK.canonicalName
@@ -208,6 +211,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
     func isCompatible(with configuredTarget: ConfiguredTarget, settings: Settings, workspaceContext: WorkspaceContext) -> Bool {
         let toolchain = effectiveToolchainOverride(originalParameters: configuredTarget.parameters, workspaceContext: workspaceContext)
         return (platform == nil || platform === settings.platform) &&
+        (platform == nil || usesHostSDK == configuredTarget.parameters.usesHostSDKForCrossCompilation(settings.sdk, core: workspaceContext.core)) &&
         (sdkVariant == nil || sdkVariant?.name == settings.sdkVariant?.name) &&
         (toolchain == nil || toolchain == settings.toolchains.map(\.identifier)) &&
         (canonicalNameSuffix == nil || canonicalNameSuffix?.nilIfEmpty == settings.sdk?.canonicalNameSuffix)
@@ -220,7 +224,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
         guard effectiveSuperimposedProperties != superimposedProperties else {
             return self
         }
-        return type(of: self).init(source: source, platform: platform, sdkVariant: sdkVariant, supportedPlatforms: supportedPlatforms, toolchain: toolchain, canonicalNameSuffix: canonicalNameSuffix, superimposedProperties: effectiveSuperimposedProperties)
+        return type(of: self).init(source: source, platform: platform, sdkVariant: sdkVariant, supportedPlatforms: supportedPlatforms, toolchain: toolchain, canonicalNameSuffix: canonicalNameSuffix, usesHostSDK: usesHostSDK, superimposedProperties: effectiveSuperimposedProperties)
     }
 
     /// Compute a derived set of build parameters with the specialization imposed on them.
@@ -253,7 +257,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
         return parameters.mergingOverrides(overrides)
     }
 
-    init(source: SpecializationSource, platform: Platform?, sdkVariant: SDKVariant?, supportedPlatforms: [String]?, toolchain: [String]?, canonicalNameSuffix: String?, swiftCompileCache: Bool? = nil, superimposedProperties: SuperimposedProperties? = nil, diagnostics: [Diagnostic] = []) {
+    init(source: SpecializationSource, platform: Platform?, sdkVariant: SDKVariant?, supportedPlatforms: [String]?, toolchain: [String]?, canonicalNameSuffix: String?, swiftCompileCache: Bool? = nil, usesHostSDK: Bool = false, superimposedProperties: SuperimposedProperties? = nil, diagnostics: [Diagnostic] = []) {
         self.source = source
         self.platform = platform
         self.sdkVariant = sdkVariant
@@ -261,6 +265,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
         self.toolchain = toolchain
         self.canonicalNameSuffix = canonicalNameSuffix
         self.swiftCompileCache = swiftCompileCache
+        self.usesHostSDK = usesHostSDK
         self.superimposedProperties = superimposedProperties
         self.diagnostics = diagnostics
     }
@@ -360,7 +365,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
     }
 
     static func == (lhs: SpecializationParameters, rhs: SpecializationParameters) -> Bool {
-        return lhs.platform?.identifier == rhs.platform?.identifier && lhs.sdkVariant?.name == rhs.sdkVariant?.name && lhs.supportedPlatforms == rhs.supportedPlatforms && lhs.toolchain == rhs.toolchain && lhs.canonicalNameSuffix == rhs.canonicalNameSuffix && lhs.superimposedProperties == rhs.superimposedProperties
+        return lhs.platform?.identifier == rhs.platform?.identifier && lhs.sdkVariant?.name == rhs.sdkVariant?.name && lhs.supportedPlatforms == rhs.supportedPlatforms && lhs.toolchain == rhs.toolchain && lhs.canonicalNameSuffix == rhs.canonicalNameSuffix && lhs.usesHostSDK == rhs.usesHostSDK && lhs.superimposedProperties == rhs.superimposedProperties
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -369,6 +374,7 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
         hasher.combine(supportedPlatforms)
         hasher.combine(toolchain)
         hasher.combine(canonicalNameSuffix)
+        hasher.combine(usesHostSDK)
         hasher.combine(superimposedProperties)
     }
 
@@ -376,6 +382,36 @@ struct SpecializationParameters: Hashable, CustomStringConvertible {
         for diag in diagnostics {
             delegate.emit(diag)
         }
+    }
+}
+
+extension BuildParameters {
+    /// The SDK of the host's platform, if the run destination is a Swift SDK for that same platform, but for another architecture. An example is building for aarch64 Linux on x86_64 Linux.
+    ///
+    /// The name of the platform is not enough to tell apart targets which build for the host and for the run destination in this case, only their SDK is.
+    func hostSDKForCrossCompilation(core: Core) -> SDK? {
+        guard let runDestination = activeRunDestination else { return nil }
+        switch runDestination.buildTarget {
+        case .toolchainSDK:
+            return nil
+        case .swiftSDK, .inMemorySwiftSDK:
+            break
+        }
+        guard let hostPlatformName = try? core.hostOperatingSystem.xcodePlatformName, runDestination.platform == hostPlatformName, let hostArch = Architecture.hostStringValue else {
+            return nil
+        }
+        // Targets for the host and for the run destination can only be built next to each other if their products go to different directories.
+        guard core.effectivePlatformName(platformName: hostPlatformName, archComponent: hostArch) != core.effectivePlatformName(platformName: hostPlatformName, archComponent: runDestination.targetArchitecture) else {
+            return nil
+        }
+        guard let sdkName = core.platformRegistry.lookup(name: hostPlatformName)?.sdkCanonicalName else { return nil }
+        return try? core.sdkRegistry.lookup(sdkName, activeRunDestination: nil)
+    }
+
+    /// Whether `sdk` builds for the host in a build whose run destination is a Swift SDK for the same platform, but for another architecture.
+    func usesHostSDKForCrossCompilation(_ sdk: SDK?, core: Core) -> Bool {
+        guard let sdk, let hostSDK = hostSDKForCrossCompilation(core: core) else { return false }
+        return sdk === hostSDK
     }
 }
 
@@ -470,13 +506,13 @@ extension SpecializationParameters {
                 canonicalNameSuffix = nil
             }
 
-            self.init(source: .target(name: configuredTarget.target.name), platform: configuredTargetSettings.platform, sdkVariant: configuredTargetSettings.sdkVariant, supportedPlatforms: SpecializationParameters.supportedPlatforms(for: configuredTargetSettings.platform, registry: workspaceContext.core.platformRegistry), toolchain: toolchain?.map { $0.identifier }, canonicalNameSuffix: canonicalNameSuffix, superimposedProperties: superimposedProperties, diagnostics: [])
+            self.init(source: .target(name: configuredTarget.target.name), platform: configuredTargetSettings.platform, sdkVariant: configuredTargetSettings.sdkVariant, supportedPlatforms: SpecializationParameters.supportedPlatforms(for: configuredTargetSettings.platform, registry: workspaceContext.core.platformRegistry), toolchain: toolchain?.map { $0.identifier }, canonicalNameSuffix: canonicalNameSuffix, usesHostSDK: configuredTarget.parameters.usesHostSDKForCrossCompilation(configuredTargetSettings.sdk, core: workspaceContext.core), superimposedProperties: superimposedProperties, diagnostics: [])
         }
     }
 
     var withoutToolchainImposition: SpecializationParameters {
         // FIXME: Strictly speaking we should remove any diagnostics related to the toolchain here.
-        return SpecializationParameters(source: self.source, platform: self.platform, sdkVariant: self.sdkVariant, supportedPlatforms: self.supportedPlatforms, toolchain: nil, canonicalNameSuffix: self.canonicalNameSuffix, superimposedProperties: self.superimposedProperties, diagnostics: self.diagnostics)
+        return SpecializationParameters(source: self.source, platform: self.platform, sdkVariant: self.sdkVariant, supportedPlatforms: self.supportedPlatforms, toolchain: nil, canonicalNameSuffix: self.canonicalNameSuffix, usesHostSDK: self.usesHostSDK, superimposedProperties: self.superimposedProperties, diagnostics: self.diagnostics)
     }
 }
 
@@ -602,7 +638,7 @@ extension SpecializationParameters {
         }
         // Create SpecializationParameters for the purpose of matching targets to which these properties should be applied when postprocessing the dependency graph
         let settings = buildRequestContext.getCachedSettings(configuredTarget.parameters, target: configuredTarget.target)
-        let superimposedSpecialization = SpecializationParameters(source: .synthesized, platform: settings.platform, sdkVariant: settings.sdkVariant, supportedPlatforms: nil, toolchain: nil, canonicalNameSuffix: nil, superimposedProperties: superimposedProperties)
+        let superimposedSpecialization = SpecializationParameters(source: .synthesized, platform: settings.platform, sdkVariant: settings.sdkVariant, supportedPlatforms: nil, toolchain: nil, canonicalNameSuffix: nil, usesHostSDK: configuredTarget.parameters.usesHostSDKForCrossCompilation(settings.sdk, core: workspaceContext.core), superimposedProperties: superimposedProperties)
         superimposedSpecializations[configuredTarget.target, default: Set<SpecializationParameters>()].insert(superimposedSpecialization)
     }
 
@@ -724,6 +760,8 @@ extension SpecializationParameters {
             let dependencySdkVariant = dependencySettings.sdkVariant?.name
             let dependencyToolchains = dependencySettings.toolchains
             guard Ref(dependencyPlatform) == platform && dependencySdkVariant == sdkVariant else { return false }
+            // When cross-compiling for the host's platform, the target may be configured both for the host and for the run destination.
+            guard parameters.usesHostSDKForCrossCompilation(sdk, core: workspaceContext.core) == ct.parameters.usesHostSDKForCrossCompilation(dependencySettings.sdk, core: workspaceContext.core) else { return false }
             // For dependencies with 'auto' SDKROOT, they get their SDK 'imposed', including if it is internal vs public SDK, not just what platform it is.
             // For such dependencies also confirm that the existing configured dependency matches 'internal vs public' for the SDK.
             if dependencyHasAutoSDKRoot, let dependencySDK = dependencySettings.sdk, let dependentSDK = sdk, dependencySDK !== dependentSDK || settings.toolchains != dependencyToolchains {
@@ -768,6 +806,10 @@ extension SpecializationParameters {
                         // We allow multiple configured targets with different SDK suffixes, this gets sorted out at the very
                         // end of computing the dependency graph.
                         if currentSettings.sdk?.canonicalNameSuffix != previousSettings.sdk?.canonicalNameSuffix {
+                            continue
+                        }
+                        // When cross-compiling for the host's platform, a target can be needed both by host tools and by targets for the run destination.
+                        if parameters.usesHostSDKForCrossCompilation(currentSettings.sdk, core: workspaceContext.core) != previousConfiguredTarget.parameters.usesHostSDKForCrossCompilation(previousSettings.sdk, core: workspaceContext.core) {
                             continue
                         }
 
@@ -840,7 +882,13 @@ extension SpecializationParameters {
         // Determine which parameters this target allows specialization for.
         let settings = buildRequestContext.getCachedSettings(filteredParameters, target: forTarget)
         let supportedPlatforms = settings.globalScope.evaluate(BuiltinMacros.SUPPORTED_PLATFORMS)
-        let shouldImposePlatform = settings.enableTargetPlatformSpecialization
+        let shouldImposePlatform: Bool
+        if specialization.usesHostSDK && !settings.enableTargetPlatformSpecialization {
+            // The run destination's Swift SDK has already replaced an automatic SDK here, because it is for the host's platform. The dependencies of host tools need the host's SDK instead, so check what the target itself asks for.
+            shouldImposePlatform = buildRequestContext.getCachedSettings(filteredParameters.replacing(activeRunDestination: nil, activeArchitecture: nil), target: forTarget).enableTargetPlatformSpecialization
+        } else {
+            shouldImposePlatform = settings.enableTargetPlatformSpecialization
+        }
 
         var imposedSupportedPlatforms: [String]?
         let specializationIsSupported: Bool
@@ -851,6 +899,14 @@ extension SpecializationParameters {
         } else {
             imposedSupportedPlatforms = nil
             specializationIsSupported = false
+        }
+
+        // Targets which only support the host platform are host tools. They, and everything they depend on, can't use the run destination's SDK if that is for a different architecture.
+        let usesHostSDK: Bool
+        if shouldImposePlatform, parameters.hostSDKForCrossCompilation(core: workspaceContext.core) != nil {
+            usesHostSDK = (specialization.usesHostSDK && specializationIsSupported) || supportedPlatforms == [settings.globalScope.evaluate(BuiltinMacros.HOST_PLATFORM)]
+        } else {
+            usesHostSDK = false
         }
 
         let imposedPlatform: Platform?
@@ -914,7 +970,7 @@ extension SpecializationParameters {
         // Compute whether the target has expressed an opinion about requiring a suffixed sdk.
         let imposedCanonicalNameSuffix: String?
         if shouldImposePlatform {
-            let initialFilteredSpecialization = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: nil, canonicalNameSuffix: nil)
+            let initialFilteredSpecialization = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: nil, canonicalNameSuffix: nil, usesHostSDK: usesHostSDK)
             let initialSettings = buildRequestContext.getCachedSettings(initialFilteredSpecialization.imposed(on: parameters, workspaceContext: workspaceContext), target: forTarget)
             let specializationSDKOptions = initialSettings.globalScope.evaluate(BuiltinMacros.SPECIALIZATION_SDK_OPTIONS)
             if specializationIsSupported {
@@ -973,7 +1029,7 @@ extension SpecializationParameters {
         // If we are imposing a platform, we also need to impose the toolchain, but skip it if the explicit setting already matches what we would impose.
         let imposedToolchain: [String]?
         if shouldImposePlatform && specializationIsSupported {
-            let specializationWithoutToolchainImposition = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: nil, canonicalNameSuffix: imposedCanonicalNameSuffix)
+            let specializationWithoutToolchainImposition = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: nil, canonicalNameSuffix: imposedCanonicalNameSuffix, usesHostSDK: usesHostSDK)
             let settingsWithToolchainImposition = buildRequestContext.getCachedSettings(specializationWithoutToolchainImposition.imposed(on: parameters, workspaceContext: workspaceContext), target: forTarget)
             let configuredToolchains = settingsWithToolchainImposition.toolchains.map({ $0.identifier })
             if let specializedToolchains = specialization.toolchain, configuredToolchains == specializedToolchains {
@@ -997,13 +1053,13 @@ extension SpecializationParameters {
             imposedSwiftCompileCache = nil
         }
 
-        let filteredSpecialization = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: imposedToolchain, canonicalNameSuffix: imposedCanonicalNameSuffix, swiftCompileCache: imposedSwiftCompileCache, superimposedProperties: specialization.superimposedProperties)
+        let filteredSpecialization = SpecializationParameters(source: .synthesized, platform: imposedPlatform, sdkVariant: imposedSdkVariant, supportedPlatforms: imposedSupportedPlatforms, toolchain: imposedToolchain, canonicalNameSuffix: imposedCanonicalNameSuffix, swiftCompileCache: imposedSwiftCompileCache, usesHostSDK: usesHostSDK, superimposedProperties: specialization.superimposedProperties)
 
         // Otherwise, we need to create a new specialization; do so by imposing the specialization on the build parameters.
         // NOTE: If the target doesn't support specialization, then unless the target comes from a package, then it's important to **not** impart those settings unless they are coming from overrides. Doing so has the side-effect of causing dependencies of downstream targets to be specialized incorrectly (e.g. a specialized target shouldn't cause its own dependencies to be specialized).
         // FIXME: rdar://80907686 (BuildParameters are ConfiguredTargets is problematic)
         // Ideally, this code shouldn't live here, but there are issues tracked in (rdar://80907686) that we need to work through.
-        if settings.enableTargetPlatformSpecialization || settings.enableBuildRequestOverrides || fromPackage {
+        if shouldImposePlatform || settings.enableBuildRequestOverrides || fromPackage {
             return lookupConfiguredTarget(forTarget, parameters: filteredSpecialization.imposed(on: parameters, workspaceContext: workspaceContext), superimposedProperties: filteredSpecialization.superimposedProperties)
         }
         else {

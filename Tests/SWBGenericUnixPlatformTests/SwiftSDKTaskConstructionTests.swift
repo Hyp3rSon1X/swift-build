@@ -283,6 +283,113 @@ fileprivate struct GenericUnixSwiftSDKTaskConstructionTests: CoreBasedTests {
         return manifestPath
     }
 
+    /// Host tools and their dependencies are built with the host's SDK, even if the Swift SDK is for the same platform as the host.
+    @Test(.requireSDKs(.host), .requireHostOS(.linux))
+    func hostToolsWithGlibcSwiftSDKForOtherArchitecture() async throws {
+        try await withTemporaryDirectory { tmpDir in
+            let hostArchitecture = try #require(Architecture.hostStringValue)
+            let architecture = Self.crossArchitecture
+            let swiftCompilerPath = try await self.swiftCompilerPath
+            let swiftVersion = try await self.swiftVersion
+
+            func target(_ name: String, type: TestStandardTarget.TargetType, supportedPlatforms: String?, dependencies: [String] = []) -> TestStandardTarget {
+                var buildSettings = ["SDKROOT": "auto"]
+                if let supportedPlatforms {
+                    buildSettings["SUPPORTED_PLATFORMS"] = supportedPlatforms
+                }
+                return TestStandardTarget(
+                    name,
+                    type: type,
+                    buildConfigurations: [TestBuildConfiguration("Debug", buildSettings: buildSettings)],
+                    buildPhases: [TestSourcesBuildPhase([TestBuildFile("\(name).swift")])],
+                    dependencies: dependencies.map { TestTargetDependency($0) }
+                )
+            }
+
+            // The settings of a target which are needed by a host tool are only passed on to its dependencies in a package.
+            let testProject = TestPackageProject(
+                "aProject",
+                groupTree: TestGroup(
+                    "SomeFiles", path: "Sources",
+                    children: ["Shared", "Macro", "BuildTool", "Library", "App"].map { TestFile("\($0).swift") }),
+                buildConfigurations: [
+                    TestBuildConfiguration("Debug", buildSettings: [
+                        "PRODUCT_NAME": "$(TARGET_NAME)",
+                        "SWIFT_EXEC": swiftCompilerPath.str,
+                        "SWIFT_VERSION": swiftVersion,
+                        "OTHER_SWIFT_FLAGS[__host_platform=YES]": "$(inherited) -DHOST_YES",
+                        "OTHER_SWIFT_FLAGS[__host_platform=NO]": "$(inherited) -DHOST_NO",
+                        "OTHER_SWIFT_FLAGS[__destination_platform=YES]": "$(inherited) -DDEST_YES",
+                        "OTHER_SWIFT_FLAGS[__destination_platform=NO]": "$(inherited) -DDEST_NO",
+                    ]),
+                ],
+                targets: [
+                    target("App", type: .commandLineTool, supportedPlatforms: "$(AVAILABLE_PLATFORMS)", dependencies: ["Library", "Macro", "BuildTool", "Shared"]),
+                    target("Library", type: .staticLibrary, supportedPlatforms: "$(AVAILABLE_PLATFORMS)", dependencies: ["Shared", "Macro"]),
+                    target("Macro", type: .hostBuildTool, supportedPlatforms: nil, dependencies: ["Shared"]),
+                    // SwiftPM uses this for executables which are only needed by build tool plugins.
+                    target("BuildTool", type: .commandLineTool, supportedPlatforms: "$(HOST_PLATFORM)", dependencies: ["Shared"]),
+                    target("Shared", type: .staticLibrary, supportedPlatforms: "$(AVAILABLE_PLATFORMS)"),
+                ])
+            // Use a dedicated core for this test so the SDKs it registers do not impact other tests
+            let core = try await Self.makeCore()
+            let tester = try TaskConstructionTester(core, testProject)
+
+            let sdkManifestPath = try await writeGlibcSwiftSDK(to: tmpDir.join("sdk"), swiftResourcesPath: "swift-usr/lib/swift")
+            let destination = try RunDestinationInfo(sdkManifestPath: sdkManifestPath, triple: "\(architecture)-unknown-linux-gnu", targetArchitecture: architecture, supportedArchitectures: [architecture], disableOnlyActiveArch: false, core: core)
+            let parameters = BuildParameters(configuration: "Debug", activeRunDestination: destination)
+
+            // The order in which targets are configured must not matter, so also start with the targets on their own.
+            for targetNames in [["App"], ["App", "Library", "Macro", "BuildTool", "Shared"], ["Shared", "BuildTool", "Macro", "Library", "App"]] {
+                let project = try #require(tester.workspace.projects.only)
+                let buildTargets = try targetNames.map { name in
+                    try BuildRequest.BuildTargetInfo(parameters: parameters, target: #require(project.targets.first(where: { $0.name == name })))
+                }
+                let buildRequest = BuildRequest(parameters: parameters, buildTargets: buildTargets, continueBuildingAfterErrors: true, useParallelTargets: true, useImplicitDependencies: false, useDryRun: false)
+
+                try await tester.checkBuild(parameters, runDestination: nil, buildRequest: buildRequest, fs: localFS) { results in
+                    results.checkNoDiagnostics()
+
+                    // Each target is built once per architecture that needs it.
+                    var tasksByOutput = [String: any PlannedTask]()
+                    results.checkTasks(.matchRuleType("SwiftDriver Compilation")) { tasks in
+                        for task in tasks {
+                            let arguments = Array(task.commandLineAsStrings)
+                            let triple = arguments.elementAfterElement("-target") ?? ""
+                            let moduleName = arguments.elementAfterElement("-module-name") ?? ""
+                            let key = "\(moduleName) \(triple.split(separator: "-").first ?? "")"
+                            #expect(tasksByOutput.updateValue(task, forKey: key) == nil, "\(key) is built more than once")
+                        }
+                    }
+                    let hostModules = ["BuildTool", "Macro", "Shared"]
+                    let destinationModules = ["App", "Library", "Shared"]
+                    #expect(Set(tasksByOutput.keys) == Set(hostModules.map { "\($0) \(hostArchitecture)" } + destinationModules.map { "\($0) \(architecture)" }))
+
+                    for name in hostModules {
+                        let task = try #require(tasksByOutput["\(name) \(hostArchitecture)"])
+                        task.checkCommandLineContains(["-DHOST_YES"])
+                        task.checkCommandLineContains(["-DDEST_NO"])
+                        for argument in ["-DHOST_NO", "-DDEST_YES", "-DSDK_TOOLSET", "-sdk", "-sysroot", "-resource-dir"] {
+                            task.checkCommandLineDoesNotContain(argument)
+                        }
+                        task.checkCommandLineNoMatch([.contains(sdkManifestPath.dirname.str)])
+                        task.checkCommandLineNoMatch([.contains("Debug-linux-\(architecture)")])
+                    }
+                    for name in destinationModules {
+                        let task = try #require(tasksByOutput["\(name) \(architecture)"])
+                        task.checkCommandLineContains(["-DHOST_YES"])
+                        task.checkCommandLineContains(["-DDEST_YES"])
+                        task.checkCommandLineDoesNotContain("-DDEST_NO")
+                        task.checkCommandLineContains(["-DSDK_TOOLSET"])
+                        task.checkCommandLineContains(["-sdk", sdkManifestPath.dirname.join("sysroot").str])
+                        task.checkCommandLineContains(["-resource-dir", sdkManifestPath.dirname.join("swift-usr/lib/swift").str])
+                        task.checkCommandLineNoMatch([.contains("Debug-linux-\(hostArchitecture)")])
+                    }
+                }
+            }
+        }
+    }
+
     /// swift-driver looks for swiftrt.o below `-sdk`, so that must not be passed if the Swift resources are somewhere else.
     @Test(.requireSDKs(.host), .requireHostOS(.linux), arguments: ["swift-usr/lib/swift", "sysroot/usr/lib/swift"])
     func linkingWithGlibcSwiftSDK(swiftResourcesPath: String) async throws {

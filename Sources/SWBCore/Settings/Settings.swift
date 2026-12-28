@@ -1807,6 +1807,10 @@ private class SettingsBuilder: ProjectMatchLookup {
                 if destinationIsMacCatalyst && supportsMacCatalyst {
                     usesReplaceableAutomaticSDKRoot = true
                 }
+                else if supportedPlatforms == [scope.evaluate(BuiltinMacros.HOST_PLATFORM)] && parameters.hostSDKForCrossCompilation(core: core) != nil {
+                    // Host tools can't use the run destination's SDK, although it is for the platform they support. They get the host's SDK when they are specialized.
+                    usesReplaceableAutomaticSDKRoot = false
+                }
                 else {
                     usesReplaceableAutomaticSDKRoot = runDestinationIsSupported
                 }
@@ -2032,7 +2036,8 @@ private class SettingsBuilder: ProjectMatchLookup {
                let destinationSDK = try? sdkRegistry.lookup(nameOrPath: destination.sdk, basePath: Path.root, activeRunDestination: destination),
                let sdkPlatform = sdk.platformName,
                let destinationPlatform = destinationSDK.platformName,
-               sdkPlatform == destinationPlatform {
+               sdkPlatform == destinationPlatform,
+               !parameters.usesHostSDKForCrossCompilation(sdk, core: core) {
                 conditionParameterValues[BuiltinMacros.destinationPlatformCondition] = ["YES"]
             } else {
                 conditionParameterValues[BuiltinMacros.destinationPlatformCondition] = ["NO"]
