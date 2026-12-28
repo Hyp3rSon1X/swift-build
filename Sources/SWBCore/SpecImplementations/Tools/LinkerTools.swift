@@ -432,6 +432,21 @@ public final class LdLinkerSpec : GenericLinkerSpec, SpecIdentifierType, @unchec
         return .init(paths: runpathSearchPaths, suppressDriverStdlibPaths: suppressDriverStdlibPaths)
     }
 
+    /// Whether an ELF target uses a Swift SDK which keeps its Swift resources outside of its root path.
+    ///
+    /// When swift-driver links for such a target and is given `-sdk`, it looks for swiftrt.o in `<sdk>/usr/lib/swift` and ignores `-resource-dir`.
+    /// Without `-sdk`, it uses `-resource-dir` for swiftrt.o and the runtime libraries, and `-sysroot` for everything else.
+    static func hasSwiftResourcesOutsideSDKRoot(_ scope: MacroEvaluationScope, lookup: ((MacroDeclaration) -> MacroExpression?)? = nil) -> Bool {
+        let resourceDir = scope.evaluate(BuiltinMacros.SWIFT_RESOURCE_DIR, lookup: lookup)
+        let sdkRoot = scope.evaluate(BuiltinMacros.SDKROOT, lookup: lookup)
+        guard !resourceDir.isEmpty, !sdkRoot.isEmpty,
+              scope.evaluate(BuiltinMacros.SWIFTC_PASS_SYSROOT, lookup: lookup),
+              scope.evaluate(BuiltinMacros.DYNAMIC_LIBRARY_EXTENSION, lookup: lookup) == ImageFormat.elf.dynamicLibraryExtension else {
+            return false
+        }
+        return !["swift", "swift_static"].contains { sdkRoot.join("usr/lib").join($0).normalize() == resourceDir.normalize() }
+    }
+
     private static func swiftcSupportsLinkingMachOType(_ type: String) -> Bool {
         // swiftc does not currently support linking relocatable objects.
         return type != "mh_object"
@@ -664,6 +679,8 @@ public final class LdLinkerSpec : GenericLinkerSpec, SpecIdentifierType, @unchec
                 return frameworkSearchPathsExpr
             case BuiltinMacros.AdditionalCommandLineArguments:
                 return additionalLinkerArgsExpr
+            case BuiltinMacros.SWIFTC_PASS_SDKROOT where resolvedLinkerDriver == .swiftc && Self.hasSwiftResourcesOutsideSDKRoot(cbc.scope):
+                return cbc.scope.namespace.parseLiteralString("NO")
             case BuiltinMacros.MACH_O_TYPE:
                 return machOType
             case BuiltinMacros.LD_DYLIB_INSTALL_NAME:

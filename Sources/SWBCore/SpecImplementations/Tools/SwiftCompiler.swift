@@ -2652,7 +2652,9 @@ public final class SwiftCompilerSpec : CompilerSpec, SpecIdentifierType, SwiftDi
 
         // If we weren't given an explicit library path, compute one
         let platformName = scope.evaluate(BuiltinMacros.PLATFORM_NAME, lookup: lookup)
-        if swiftLibraryPath.isEmpty {
+        // If a Swift SDK keeps its Swift resources outside of its root path, the driver finds the libraries through -resource-dir;
+        // the ones next to the compiler are the host's.
+        if swiftLibraryPath.isEmpty && !LdLinkerSpec.hasSwiftResourcesOutsideSDKRoot(scope, lookup: lookup) {
             // Look next to the compiler and in the toolchains for one.
             if shouldStaticLinkStdlib {
                 swiftLibraryPath = findSearchPathForLibrary(executablePath: swiftc, possibleNames: [

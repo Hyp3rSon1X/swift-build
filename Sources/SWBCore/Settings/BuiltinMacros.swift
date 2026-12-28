@@ -1122,6 +1122,7 @@ public final class BuiltinMacros {
     public static let SWIFT_OBJC_INTEROP_MODE = BuiltinMacros.declareStringMacro("SWIFT_OBJC_INTEROP_MODE")
     public static let SWIFT_OPTIMIZATION_LEVEL = BuiltinMacros.declareStringMacro("SWIFT_OPTIMIZATION_LEVEL")
     public static let SWIFT_PACKAGE_NAME = BuiltinMacros.declareStringMacro("SWIFT_PACKAGE_NAME")
+    public static let SWIFT_RESOURCE_DIR = BuiltinMacros.declarePathMacro("SWIFT_RESOURCE_DIR")
     public static let SWIFT_SDK_TOOLSETS = BuiltinMacros.declarePathListMacro("SWIFT_SDK_TOOLSETS")
     public static let SWIFT_SKIP_INSTALLED_HEADER_INTERFACE_VERIFICATION = BuiltinMacros.declareBooleanMacro("SWIFT_SKIP_INSTALLED_HEADER_INTERFACE_VERIFICATION")
     public static let SWIFT_SYSTEM_INCLUDE_PATHS = BuiltinMacros.declarePathListMacro("SWIFT_SYSTEM_INCLUDE_PATHS")
@@ -2395,6 +2396,7 @@ public final class BuiltinMacros {
         SWIFT_OBJC_INTEROP_MODE,
         SWIFT_OPTIMIZATION_LEVEL,
         SWIFT_PACKAGE_NAME,
+        SWIFT_RESOURCE_DIR,
         SWIFT_SDK_TOOLSETS,
         SWIFT_SKIP_INSTALLED_HEADER_INTERFACE_VERIFICATION,
         SWIFT_SYSTEM_INCLUDE_PATHS,

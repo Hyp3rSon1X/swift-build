@@ -245,4 +245,91 @@ fileprivate struct GenericUnixSwiftSDKTaskConstructionTests: CoreBasedTests {
             }
         }
     }
+
+    /// The architecture of the Swift SDK in the tests below, which is different from the host's.
+    private static let crossArchitecture = Architecture.hostStringValue == "x86_64" ? "aarch64" : "x86_64"
+
+    private func writeGlibcSwiftSDK(to sdkDir: Path, swiftResourcesPath: String) async throws -> Path {
+        let architecture = Self.crossArchitecture
+        let manifestPath = sdkDir.join("swift-sdk.json")
+        try localFS.createDirectory(sdkDir, recursive: true)
+        try await localFS.writeFileContents(manifestPath, waitForNewTimestamp: false) { stream in
+            stream.write("""
+            {
+                "schemaVersion": "4.0",
+                "targetTriples": {
+                    "\(architecture)-unknown-linux-gnu": {
+                        "toolsetPaths": [
+                            "toolset.json"
+                        ],
+                        "sdkRootPath": "sysroot",
+                        "swiftResourcesPath": "\(swiftResourcesPath)",
+                        "swiftStaticResourcesPath": "\(swiftResourcesPath)_static"
+                    }
+                }
+            }
+            """)
+        }
+        try await localFS.writeFileContents(sdkDir.join("toolset.json"), waitForNewTimestamp: false) { stream in
+            stream.write("""
+            {
+                "schemaVersion": "1.0",
+                "swiftCompiler": {
+                    "extraCLIOptions": ["-DSDK_TOOLSET"]
+                }
+            }
+            """)
+        }
+        return manifestPath
+    }
+
+    /// swift-driver looks for swiftrt.o below `-sdk`, so that must not be passed if the Swift resources are somewhere else.
+    @Test(.requireSDKs(.host), .requireHostOS(.linux), arguments: ["swift-usr/lib/swift", "sysroot/usr/lib/swift"])
+    func linkingWithGlibcSwiftSDK(swiftResourcesPath: String) async throws {
+        try await withTemporaryDirectory { tmpDir in
+            let architecture = Self.crossArchitecture
+            let swiftCompilerPath = try await self.swiftCompilerPath
+            let swiftVersion = try await self.swiftVersion
+            let testProject = TestProject(
+                "aProject",
+                groupTree: TestGroup("SomeFiles", path: "Sources", children: [TestFile("main.swift")]),
+                targets: [
+                    TestStandardTarget(
+                        "App",
+                        type: .commandLineTool,
+                        buildConfigurations: [
+                            TestBuildConfiguration("Debug", buildSettings: [
+                                "PRODUCT_NAME": "$(TARGET_NAME)",
+                                "SDKROOT": "auto",
+                                "SUPPORTED_PLATFORMS": "$(AVAILABLE_PLATFORMS)",
+                                "LINKER_DRIVER": "swiftc",
+                                "SWIFT_EXEC": swiftCompilerPath.str,
+                                "SWIFT_VERSION": swiftVersion,
+                            ]),
+                        ],
+                        buildPhases: [TestSourcesBuildPhase([TestBuildFile("main.swift")])]),
+                ])
+            let core = try await Self.makeCore()
+            let tester = try TaskConstructionTester(core, testProject)
+
+            let sdkDir = tmpDir.join("sdk")
+            let sdkManifestPath = try await writeGlibcSwiftSDK(to: sdkDir, swiftResourcesPath: swiftResourcesPath)
+            let destination = try RunDestinationInfo(sdkManifestPath: sdkManifestPath, triple: "\(architecture)-unknown-linux-gnu", targetArchitecture: architecture, supportedArchitectures: [architecture], disableOnlyActiveArch: false, core: core)
+            let parameters = BuildParameters(configuration: "Debug", activeRunDestination: destination)
+            await tester.checkBuild(parameters, runDestination: nil, fs: localFS) { results in
+                results.checkNoDiagnostics()
+                results.checkTask(.matchTargetName("App"), .matchRuleType("Ld")) { task in
+                    task.checkCommandLineContains(["-sysroot", sdkDir.join("sysroot").str])
+                    task.checkCommandLineContains(["-resource-dir", sdkDir.join(swiftResourcesPath).str])
+                    if swiftResourcesPath.hasPrefix("sysroot/") {
+                        task.checkCommandLineContains(["-sdk", sdkDir.join("sysroot").str])
+                    } else {
+                        task.checkCommandLineDoesNotContain("-sdk")
+                        // The libraries next to the compiler are the host's.
+                        task.checkCommandLineDoesNotContain("-L\(swiftCompilerPath.dirname.dirname.join("lib/swift/linux").str)")
+                    }
+                }
+            }
+        }
+    }
 }
