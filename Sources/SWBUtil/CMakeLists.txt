@@ -60,6 +60,7 @@ add_library(SWBUtil
   Lock.swift
   MachO.swift
   Math.swift
+  MemoryTrimming.swift
   Misc+Async.swift
   Misc.swift
   MsgPack.swift

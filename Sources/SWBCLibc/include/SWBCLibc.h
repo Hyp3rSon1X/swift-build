@@ -25,4 +25,9 @@ typedef struct {
 } Dl_info;
 
 int dladdr(void *addr, Dl_info *info);
+
+#ifdef __GLIBC__
+// Not part of the Glibc module.
+#include <malloc.h>
+#endif
 #endif

@@ -108,7 +108,9 @@ package actor BuildManager {
         //
         // FIXME: Make the lower-level build system actually do this, or do something else here (like dispatch one build at a time).
         // Execute the build.
+        let memoryTrimming = MemoryTrimming()
         await operation.build()
+        memoryTrimming.stop()
 
         // Once the build is complete, de-register it.
         operations[operation.uuid] = nil
