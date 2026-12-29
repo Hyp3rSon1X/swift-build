@@ -1608,6 +1608,7 @@ internal final class OperationSystemAdaptor: SWBLLBuild.BuildSystemDelegate, Act
         cleanupGlobalModuleCache()
         pruneExplicitPrecompiledModules()
 
+        let swiftModuleDependencyGraph = dynamicOperationContext.swiftModuleDependencyGraph
         await queue.sync {
             self.isCompleted = true
 
@@ -1629,6 +1630,9 @@ internal final class OperationSystemAdaptor: SWBLLBuild.BuildSystemDelegate, Act
             // Reset the DynamicOperationContext to free cached info from the finished build.
             self.dynamicOperationContext.reset(completionToken: completionToken)
         }
+
+        // The incremental build records flushed above must be written, and their diagnostics emitted, before the build ends.
+        await swiftModuleDependencyGraph.waitForCompletion()
     }
 
     func diagnoseInvalidNegativeStatCacheEntries(buildSucceeded: Bool) {

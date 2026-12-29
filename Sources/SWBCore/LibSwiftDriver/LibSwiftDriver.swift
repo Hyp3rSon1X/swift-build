@@ -132,12 +132,16 @@ public final class SwiftModuleDependencyGraph: SwiftGlobalExplicitDependencyGrap
 
     private let registryQueue = SWBQueue(label: "SwiftModuleDependencyGraph", autoreleaseFrequency: .workItem)
     private var registry: [String: LibSwiftDriver] = [:]
+    /// Writes the incremental build state of finished targets. This is a queue of its own, so targets which are still being built don't wait for it, and
+    /// it is serial, because a driver loads the declarations of all imported modules to write its state: only one driver at a time may hold them.
+    private let writeQueue = SWBQueue(label: "SwiftModuleDependencyGraph.write", autoreleaseFrequency: .workItem)
     private var globalExplicitDependencyTracker = GlobalExplicitDependencyTracker()
 
     public init() {}
 
     public func waitForCompletion() async {
         await registryQueue.sync { }
+        await writeQueue.sync { }
     }
 
     /// Plans a build and stores it for a given unique identifier.
@@ -254,24 +258,28 @@ public final class SwiftModuleDependencyGraph: SwiftGlobalExplicitDependencyGrap
     /// Serialize incremental build state for the given key and removes its state from memory
     public func cleanUpForAllKeys(diagnosticsHandler: (([SWBUtil.Diagnostic]) -> Void)?) {
         registryQueue.async {
-            for driver in self.registry.values {
-                let diagnostics = driver.writeIncrementalBuildInformation()
-                if !diagnostics.isEmpty {
-                    diagnosticsHandler?(diagnostics)
-                }
+            for key in Array(self.registry.keys) {
+                self.writeAndRemoveDriver(key: key, diagnosticsHandler: diagnosticsHandler)
             }
-            self.registry.removeAll()
         }
     }
 
     /// Serialize incremental build state for the given key and removes its state from memory
     public func cleanUp(key: String, diagnosticsHandler: (([SWBUtil.Diagnostic]) -> Void)?) {
         registryQueue.async {
-            if let driver = self.registry.removeValue(forKey: key) {
-                let diagnostics = driver.writeIncrementalBuildInformation()
-                if !diagnostics.isEmpty {
-                    diagnosticsHandler?(diagnostics)
-                }
+            self.writeAndRemoveDriver(key: key, diagnosticsHandler: diagnosticsHandler)
+        }
+    }
+
+    /// Must be called on the registry queue. The driver is freed as soon as its state is written.
+    private func writeAndRemoveDriver(key: String, diagnosticsHandler: (([SWBUtil.Diagnostic]) -> Void)?) {
+        guard let driver = self.registry.removeValue(forKey: key) else {
+            return
+        }
+        writeQueue.async {
+            let diagnostics = driver.writeIncrementalBuildInformation()
+            if !diagnostics.isEmpty {
+                diagnosticsHandler?(diagnostics)
             }
         }
     }
